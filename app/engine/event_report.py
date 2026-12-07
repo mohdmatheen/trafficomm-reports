@@ -111,6 +111,13 @@ FAB_IOS_PLT_CASA = {
         {"header": "ntb_casa_isl_congratulation_view", "event": "ntb_casa_isl_congratulation_view"},
     ],
     "sheet_campaign_label": "",
+    # The team's Google Sheet ("Internal Report - FAB", tab "CASA <Month> <Year>") has one block per campaign:
+    # Date | Impression | Clicks | Installs | <event>. Each block counts one event for one campaign; Impression,
+    # Clicks and Installs come from the AppsFlyer dashboard export (platform table, one row per day and campaign).
+    "sheet_blocks": [
+        {"label": "CASA Conventional", "campaign_contains": "SA~CONV", "event": "casa_ntb_congratulations_view"},
+        {"label": "CASA Islamic", "campaign_contains": "SA~ISL", "event": "ntb_casa_isl_congratulation_view"},
+    ],
 }
 BUILTIN_RECIPES = [FAB_CASA_ALWAYS_ON, FAB_IOS_PLT_ALL_EVENTS, FAB_IOS_PLT_CASA]
 
@@ -648,7 +655,7 @@ BOLD = Font(bold=True)
 THIN = Side(style="thin", color="9BC2E6")
 
 
-def write_workbook(recipe: dict, run: dict, prev: dict | None, path: str) -> dict:
+def write_workbook(recipe: dict, run: dict, prev: dict | None, path: str, blocks: list[dict] | None = None) -> dict:
     wb = openpyxl.Workbook()
     ws = wb.active
     ws.title = (prev or {}).get("sheet_title") or recipe["sheet_title"]
@@ -734,6 +741,26 @@ def write_workbook(recipe: dict, run: dict, prev: dict | None, path: str) -> dic
     gs.column_dimensions["B"].width = 12
     for j in range(len(recipe["columns"])):
         gs.column_dimensions[get_column_letter(3 + j)].width = max(14, len(recipe["columns"][j]["header"]) + 4)
+
+    # Google Sheet blocks: one block per campaign, laid out like the team's monthly tab
+    if blocks:
+        bs = wb.create_sheet("Google Sheet blocks")
+        r0 = 1
+        for b in blocks:
+            bs.cell(r0, 1, b["label"]).font = BOLD
+            heads = ["Date"] + [lbl for _, lbl, _ in DASH_METRICS] + [b["event"]]
+            for j, h in enumerate(heads, 1):
+                c = bs.cell(r0 + 1, j, h)
+                c.font, c.fill = BOLD, HEAD_FILL
+            for i, x in enumerate(b["rows"], r0 + 2):
+                d = dt.date.fromisoformat(x["date"])
+                bs.cell(i, 1, dt.datetime(d.year, d.month, d.day)).number_format = "yyyy-mm-dd"
+                for j, (key, _, _) in enumerate(DASH_METRICS, 2):
+                    bs.cell(i, j, _fmt(x[key]) if key in x else None)
+                bs.cell(i, 2 + len(DASH_METRICS), x["value"])
+            r0 += len(b["rows"]) + 4
+        for k, w in {"A": 14, "B": 14, "C": 14, "D": 12, "E": 36}.items():
+            bs.column_dimensions[k].width = w
 
     # Final deduplicated: the rows behind every count (the source of the pivot in the manual file)
     fd = wb.create_sheet("Final deduplicated")
@@ -848,9 +875,173 @@ def _load_grids(path: str, name: str) -> list[tuple[str, list[list]]]:
     return out
 
 
-def verify_sheet(path: str, name: str, recipe: dict, rows: list[dict]) -> dict:
+# ---------------------------------------------------------------------------
+# AppsFlyer dashboard export (delivery figures) and per-campaign sheet blocks
+# ---------------------------------------------------------------------------
+DASH_METRICS = [("impressions", "Impression", ("impressions", "impression")),
+                ("clicks", "Clicks", ("clicks",)),
+                ("installs", "Installs", ("installs appsflyer", "installs"))]
+
+
+def _dash_index(head: list[str]) -> dict | None:
+    low = [str(h or "").strip().lower() for h in head]
+    if "date" not in low or "campaign" not in low:
+        return None
+    idx = {"date": low.index("date"), "campaign": low.index("campaign")}
+    for key, _, names in DASH_METRICS:
+        hit = next((low.index(n) for n in names if n in low), None)
+        if hit is not None:
+            idx[key] = hit
+    return idx if "impressions" in idx and "clicks" in idx else None
+
+
+def sniff_dashboard(path: str, name: str) -> bool:
+    """An AppsFlyer dashboard export (Date, Campaign, Impressions, Clicks ...), not a raw event export."""
+    if not name.lower().endswith(".csv"):
+        return False
+    try:
+        head, _ = _read_table(path)
+    except Exception:  # noqa: BLE001
+        return False
+    return _dash_index(head) is not None and "Event Name" not in head
+
+
+def read_dashboard(path: str) -> dict[tuple[dt.date, str], dict]:
+    """{(day, campaign): {impressions, clicks, installs}} summed over rows with the same day and campaign."""
+    head, rows = _read_table(path)
+    idx = _dash_index(head)
+    out: dict[tuple[dt.date, str], dict] = {}
+    if not idx:
+        return out
+    for r in rows:
+        if idx["date"] >= len(r):
+            continue
+        d = _parse_day(str(r[idx["date"]]))
+        if not d:
+            continue
+        camp = str(r[idx["campaign"]]) if idx["campaign"] < len(r) else ""
+        slot = out.setdefault((d, camp), {k: 0 for k, _, _ in DASH_METRICS})
+        for key, _, _ in DASH_METRICS:
+            if key in idx and idx[key] < len(r):
+                v = _num(r[idx[key]])
+                if isinstance(v, (int, float)):
+                    slot[key] += v
+    return out
+
+
+def block_rows(recipe: dict, run: dict, dashboard: dict | None) -> list[dict]:
+    """One block per campaign as the team's sheet has it: per day the block's event counted for that campaign only
+    (after the report's de-duplication) plus the dashboard's Impression, Clicks and Installs for that campaign."""
+    out = []
+    for b in recipe.get("sheet_blocks") or []:
+        mark = b["campaign_contains"].lower()
+        counts = Counter(x["day"] for x in run["final"] if x["event"] == b["event"] and mark in x["campaign"].lower())
+        rows = []
+        d = run["month_start"]
+        while d and d <= run["end_day"]:
+            row = {"date": d.isoformat(), "day": f"{d.day}-{d:%B}", "value": counts.get(d, 0)}
+            if dashboard is not None:
+                for key, _, _ in DASH_METRICS:
+                    row[key] = sum(v[key] for (dd, camp), v in dashboard.items() if dd == d and mark in camp.lower())
+            rows.append(row)
+            d += dt.timedelta(days=1)
+        out.append({"label": b["label"], "event": b["event"], "has_dashboard": dashboard is not None, "rows": rows})
+    return out
+
+
+def _fmt(v):
+    return int(v) if isinstance(v, float) and v.is_integer() else v
+
+
+def verify_sheet_blocks(path: str, name: str, blocks: list[dict]) -> dict:
+    """Compare per-campaign blocks with the team's sheet: for each block a header row with 'Date' and the block's
+    event column (Impression / Clicks / Installs alongside when the dashboard export was uploaded)."""
+    try:
+        grids = _load_grids(path, name)
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "title": "The Google Sheet export couldn't be opened", "errors": [
+            f"{type(e).__name__}: {str(e)[:160]}"], "fix": "In Google Sheets use File > Download > Microsoft Excel (.xlsx) and upload that file.", "warnings": []}
+    errors, warnings, matched, days, tabs = [], [], 0, 0, []
+    for b in blocks:
+        rows = b["rows"]
+        if not rows:
+            continue
+        first = dt.date.fromisoformat(rows[0]["date"])
+        ev = b["event"].strip().lower()
+        best = None
+        for tab, grid in grids:
+            for ri, row in enumerate(grid):
+                cells = [str(v or "").strip().lower() for v in row]
+                if ev not in cells or "date" not in cells:
+                    continue
+                pos = {"value": cells.index(ev)}
+                for key, _, names in DASH_METRICS:
+                    hit = next((cells.index(n) for n in names if n in cells), None)
+                    if hit is not None:
+                        pos[key] = hit
+                dcol = cells.index("date")
+                found = {}
+                for rj in range(ri + 1, min(len(grid), ri + 45)):
+                    r = grid[rj]
+                    d = _sheet_day(r[dcol], first.year, first.month) if dcol < len(r) else None
+                    if d and d.year == first.year and d.month == first.month:
+                        found.setdefault(d, (rj + 1, r))
+                score = len([x for x in rows if dt.date.fromisoformat(x["date"]) in found])
+                if best is None or score > best["score"]:
+                    best = {"tab": tab, "header_row": ri + 1, "pos": pos, "found": found, "score": score}
+        if not best:
+            errors.append(f"{b['label']}: no table with a 'Date' column and a '{b['event']}' column was found.")
+            continue
+        if not best["score"]:
+            errors.append(f"{b['label']}: tab '{best['tab']}' has the columns (row {best['header_row']}) but no {first:%B %Y} day rows.")
+            continue
+        tabs.append(f"{b['label']} in '{best['tab']}' row {best['header_row']}")
+        want_cols = [("value", b["event"])] + ([(k, lbl) for k, lbl, _ in DASH_METRICS] if b.get("has_dashboard") else [])
+        for x in rows:
+            days += 1
+            d = dt.date.fromisoformat(x["date"])
+            if d not in best["found"]:
+                errors.append(f"{b['label']} {x['day']} is missing from the sheet.")
+                continue
+            rno, r = best["found"][d]
+            bad = []
+            for key, lbl in want_cols:
+                if key not in best["pos"]:
+                    if key != "value":
+                        warnings.append(f"{b['label']}: no '{lbl}' column next to {b['event']}, so it wasn't checked.")
+                        best["pos"][key] = None
+                    continue
+                ci = best["pos"][key]
+                if ci is None:
+                    continue
+                want = x[key]
+                got = _num(r[ci] if ci < len(r) else None)
+                if got == "text" or got is None:
+                    bad.append(f"{lbl} is {'empty' if got is None else 'not a number'} (should be {_fmt(want)})")
+                elif abs(float(got) - float(want)) > 1e-9:
+                    bad.append(f"{lbl} is {_fmt(got)} (should be {_fmt(want)})")
+            if bad:
+                errors.append(f"{b['label']} {x['day']} (tab '{best['tab']}' row {rno}): " + "; ".join(bad) + ".")
+            else:
+                matched += 1
+    if not blocks or not any(b["rows"] for b in blocks):
+        return {"ok": False, "title": "The report has no day rows to check", "errors": [], "fix": "Rebuild the report first.", "warnings": []}
+    warnings = list(dict.fromkeys(warnings))
+    if not any(b.get("has_dashboard") for b in blocks):
+        warnings.append("Impression, Clicks and Installs weren't checked: upload the AppsFlyer dashboard export with the raw files to include them.")
+    ok = not errors
+    return {"ok": ok, "tab": "; ".join(tabs), "header_row": None, "matched": matched, "days": days, "errors": errors, "warnings": warnings,
+            "title": (f"Google Sheet matches the report: {matched} of {days} campaign-days ({'; '.join(tabs)})" if ok else
+                      f"Google Sheet doesn't match the report on {len(errors)} campaign-day{'s' if len(errors) != 1 else ''}"),
+            "fix": None if ok else "Copy each block from the 'Google Sheet blocks' tab of the report into the matching block of the monthly "
+                                    "Google Sheet tab, then download it again (File > Download > Microsoft Excel .xlsx) and upload it here."}
+
+
+def verify_sheet(path: str, name: str, recipe: dict, rows: list[dict], blocks: list[dict] | None = None) -> dict:
     """Compare the employee's Google Sheet export with the report's day rows. Every day in the
     report must be in the sheet with the same figure in every event column."""
+    if recipe.get("sheet_blocks") and blocks:
+        return verify_sheet_blocks(path, name, blocks)
     try:
         grids = _load_grids(path, name)
     except Exception as e:  # noqa: BLE001

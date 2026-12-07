@@ -561,3 +561,112 @@ def test_web_fab_campaign_report_with_only_appsflyer_files_is_refused(emp, tmp_p
         assert emp.post(f"/api/tasks/{tid}/files", headers=H, files={"file": (f["name"], open(f["path"], "rb"))}, data={"role": "raw"}).status_code == 200
     r = emp.post(f"/api/tasks/{tid}/submit", headers=H)
     assert r.status_code == 400 and "Daily app-event report" in r.text
+
+
+# ---------------------------------------------------------------------------------------------- CASA: per-campaign sheet blocks
+CONV = "AN~X_CN~CASA_PB~PLT_SA~CONV_PR~isave_account"
+ISL = "AN~X_CN~CASA_PB~PLT_SA~ISL_PR~islamic_savings_account"
+CASA = E.FAB_IOS_PLT_CASA
+NTB, ISLEV = "casa_ntb_congratulations_view", "ntb_casa_isl_congratulation_view"
+
+
+def casa_exports(folder, last_day):
+    """iOS in-app + non-organic rows for the two CASA campaigns. The Islamic campaign also fires the conventional
+    event (counted in the report, not in the Conventional block). Returns (files, expected blocks)."""
+    rows = {("ios", "in_app"): [], ("ios", "non_organic"): []}
+    exp = {"CASA Conventional": {}, "CASA Islamic": {}}
+    for day in range(1, last_day + 1):
+        for k in range(day % 3 + 1):
+            rows[("ios", "in_app")].append(_row(day, NTB, f"C{day}{k}", CONV, "ios"))
+        exp["CASA Conventional"][day] = day % 3 + 1
+        for k in range(day + 2):
+            rows[("ios", "non_organic")].append(_row(day, ISLEV, f"I{day}{k}", ISL, "ios"))
+            rows[("ios", "in_app")].append(_row(day, NTB, f"J{day}{k}", ISL, "ios"))
+        rows[("ios", "in_app")].append(_row(day, ISLEV, f"I{day}0", ISL, "ios", hour=12))  # duplicate device+event: once
+        exp["CASA Islamic"][day] = day + 2
+    return write_exports(folder, last_day, rows=rows), exp
+
+
+def casa_dashboard(path, last_day):
+    with open(path, "w", newline="") as fh:
+        w = csv.writer(fh)
+        w.writerow(["Date", "Campaign", "Impressions", "Clicks", "Total attributions appsflyer", "Installs appsflyer"])
+        for day in range(1, last_day + 1):
+            w.writerow([f"2026-11-{day:02d}", ISL, 1000 * day, 100 * day, 50, 10 + day])
+    return path
+
+
+def casa_sheet(path, blocks, tweak=None):
+    """The team's monthly tab: a block per campaign with Date | Impression | Clicks | Installs | <event>."""
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "CASA November2026"
+    r0 = 2
+    for b in blocks:
+        ws.cell(r0, 2, "Start Date : 1st November")
+        ws.cell(r0, 4, b["label"] + " - AN~X")
+        for j, h in enumerate(["Date", "Impression", "Clicks", "Installs", b["event"], "Flight ID"]):
+            ws.cell(r0 + 3, 2 + j, h)
+        for i, x in enumerate(b["rows"]):
+            d = dt.date.fromisoformat(x["date"])
+            vals = [dt.datetime(d.year, d.month, d.day), x.get("impressions", 0), x.get("clicks", 0), x.get("installs", 0), x["value"], "f1"]
+            if tweak and (b["label"], d.day) in tweak:
+                vals[4] = tweak[(b["label"], d.day)]
+            for j, v in enumerate(vals):
+                ws.cell(r0 + 4 + i, 2 + j, v)
+        r0 += 37
+    wb.save(path)
+    return path
+
+
+def run_casa(tmp, raw, with_dash=True):
+    prev_raw, _ = casa_exports(str(tmp / "prevraw"), 3)
+    prev = str(tmp / "FAB_IOS-PLT Report - CASA_03_11_2026.xlsx")
+    E.write_workbook(CASA, E.build_counts(CASA, prev_raw), None, prev)
+    files = list(raw) + ([{"name": "my_dashboards_exportplatform-table_unified_view_2026-11-01__2026-11-04_Asia_Dubai_AED.csv",
+                           "path": casa_dashboard(str(tmp / "dash.csv"), 4)}] if with_dash else [])
+    return run_event(tmp / "w", files, [prev])
+
+
+def test_casa_blocks_count_each_event_for_its_own_campaign_and_add_dashboard(tmp_path):
+    raw, exp = casa_exports(str(tmp_path / "raw"), 4)
+    res = run_casa(tmp_path, raw)
+    assert res["status"] == "awaiting_sheet", res.get("error")
+    blocks = {b["label"]: b for b in res["event"]["blocks"]}
+    for label in exp:
+        assert [r["value"] for r in blocks[label]["rows"]] == [exp[label][d] for d in range(1, 5)], label
+    isl = blocks["CASA Islamic"]["rows"]
+    assert [(r["impressions"], r["clicks"], r["installs"]) for r in isl] == [(1000 * d, 100 * d, 10 + d) for d in range(1, 5)]
+    assert all(r["impressions"] == 0 for r in blocks["CASA Conventional"]["rows"])  # no dashboard row for it
+    # the report itself still counts the conventional event on every CASA campaign, as before
+    ntb = next(r for r in res["event"]["rows"] if r["date"] == "2026-11-04")["values"][0]
+    assert ntb == exp["CASA Conventional"][4] + 6
+    assert chk(res, "event_blocks")["status"] == "pass"
+    wb = openpyxl.load_workbook(res["artifacts"][0]["path"])
+    assert "Google Sheet blocks" in wb.sheetnames and wb["Google Sheet blocks"]["A1"].value == "CASA Conventional"
+
+
+def test_casa_sheet_check_reads_the_teams_campaign_blocks(tmp_path):
+    raw, _ = casa_exports(str(tmp_path / "raw"), 4)
+    res = run_casa(tmp_path, raw)
+    ev = res["event"]
+    ok = E.verify_sheet(casa_sheet(str(tmp_path / "ok.xlsx"), ev["blocks"]), "Internal Report - FAB.xlsx", CASA, ev["rows"], ev["blocks"])
+    assert ok["ok"] and ok["matched"] == 8 and "CASA November2026" in ok["tab"], ok
+    bad = E.verify_sheet(casa_sheet(str(tmp_path / "bad.xlsx"), ev["blocks"], tweak={("CASA Islamic", 2): 99}),
+                         "Internal Report - FAB.xlsx", CASA, ev["rows"], ev["blocks"])
+    assert not bad["ok"] and any("CASA Islamic 2-November" in e and "99" in e for e in bad["errors"]), bad
+    # a wrong Impression figure is caught when the dashboard export was used
+    blocks = [dict(b, rows=[dict(r) for r in b["rows"]]) for b in ev["blocks"]]
+    blocks[1]["rows"][0]["impressions"] = 5
+    wrong = E.verify_sheet(casa_sheet(str(tmp_path / "imp.xlsx"), blocks), "x.xlsx", CASA, ev["rows"], ev["blocks"])
+    assert not wrong["ok"] and any("Impression is 5" in e for e in wrong["errors"])
+
+
+def test_casa_without_dashboard_checks_events_only(tmp_path):
+    raw, _ = casa_exports(str(tmp_path / "raw"), 4)
+    res = run_casa(tmp_path, raw, with_dash=False)
+    assert res["status"] == "awaiting_sheet" and chk(res, "event_blocks")["status"] == "warn"
+    ev = res["event"]
+    full = [dict(b, rows=[dict(r, impressions=7, clicks=7, installs=7) for r in b["rows"]]) for b in ev["blocks"]]
+    v = E.verify_sheet(casa_sheet(str(tmp_path / "s.xlsx"), full), "x.xlsx", CASA, ev["rows"], ev["blocks"])
+    assert v["ok"] and any("weren't checked" in w for w in v["warnings"])

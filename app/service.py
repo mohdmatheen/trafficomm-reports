@@ -782,7 +782,7 @@ def verify_google_sheet(s, task: Task, user: User, f: TaskFile) -> dict:
     recipe = ev.get("new_recipe") or next((r for r in E.recipes_for(task.client.name, profile_settings(task)) if r["key"] == ev.get("recipe_key")), None)
     if not recipe:
         recipe = {"columns": [{"header": h, "event": h} for h in ev.get("headers", [])]}
-    res = E.verify_sheet(f.stored_path, f.original_name, recipe, ev["rows"])
+    res = E.verify_sheet(f.stored_path, f.original_name, recipe, ev["rows"], ev.get("blocks"))
     res.update({"file": f.original_name, "file_id": f.id, "at": now().isoformat(), "by": user.name})
     history = list(R.get("sheet_checks") or [])
     history.append(res)

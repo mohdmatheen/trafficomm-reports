@@ -20,7 +20,10 @@ written client consent. Never commit FAB exports, workbooks or identifiers.
   Twenty_Percent_Cashback_PLT, Travel_PLT, Cinema_PLT; 4 CASA congratulation events. 25 Nov reproduced exactly (1388).
 - **IOS-PLT All events**: iOS only; every campaign **except** the 5 Always On campaigns; tab name
   "FAB_IOS-PLT - <Mon>_All events" (month ignored). Several columns are constant zero by design.
-- **IOS-PLT CASA**: iOS only; campaign contains "CASA"; 2 NTB congratulation events.
+- **IOS-PLT CASA**: iOS only; campaign contains "CASA"; 2 NTB congratulation events. The team's sheet tab
+  "CASA <Month> <Year>" has a block per campaign: Conventional (`SA~CONV`, casa_ntb_congratulations_view) and
+  Islamic (`SA~ISL`, ntb_casa_isl_congratulation_view), each with Impression/Clicks/Installs from the AppsFlyer
+  dashboard export. The sheet check compares those blocks (exact on 1-7 Dec 2026).
 - Previous-day mismatches within AppsFlyer's revisions are warnings for built-in types.
 
 ## Open discrepancy (pilot, AI Support "FAB iOS All Events discrepancy")

@@ -40,6 +40,8 @@ def run_event_report(inp, stage, check_cancel=lambda: None, provider=None) -> di
     checks: list[dict] = []
     stage("inspecting", "Reading the AppsFlyer exports and the previous day's report")
     raw = [{"name": f["name"], "path": f["path"]} for f in inp.files if f["role"] == "raw" and not f.get("excluded")]
+    dash_files = [f for f in raw if E.sniff_dashboard(f["path"], f["name"])]  # delivery figures, not raw events
+    raw = [f for f in raw if f not in dash_files]
     prevs = [f for f in inp.files if f["role"] == "previous_report" and not f.get("excluded")]
     if not raw:
         return _blocked(result, E.ReportError("No raw exports were uploaded",
@@ -158,7 +160,25 @@ def run_event_report(inp, stage, check_cancel=lambda: None, provider=None) -> di
     stage("generating", "Writing the updated report")
     fname = E.output_name(recipe, run["end_day"], prev_file["name"])
     path = os.path.join(out_dir, fname)
-    E.write_workbook(recipe, run, prev, path)
+    blocks = None
+    if recipe.get("sheet_blocks"):
+        dashboard = None
+        if dash_files:
+            dashboard = {}
+            for f in dash_files:
+                for k, v in E.read_dashboard(f["path"]).items():
+                    slot = dashboard.setdefault(k, {m: 0 for m, _, _ in E.DASH_METRICS})
+                    for m in slot:
+                        slot[m] += v.get(m, 0)
+        blocks = E.block_rows(recipe, run, dashboard)
+        checks.append({"id": "event_blocks", "title": "Google Sheet blocks (per campaign)", "status": "pass" if dash_files else "warn",
+                       "message": ("Impression, Clicks and Installs filled from " + ", ".join(f["name"] for f in dash_files)) if dash_files else
+                                  "No AppsFlyer dashboard export uploaded: the blocks have the event counts only. Upload it with the raw files to fill Impression, Clicks and Installs.",
+                       "details": [f"{b['label']}: {b['event']} = {sum(x['value'] for x in b['rows'])}" for b in blocks]})
+    elif dash_files:
+        checks.append({"id": "event_inputs_dash", "title": "Dashboard export", "status": "warn",
+                       "message": "This report type doesn't use the AppsFlyer dashboard export, so it was ignored.", "details": [f["name"] for f in dash_files]})
+    E.write_workbook(recipe, run, prev, path, blocks)
     rows = E.sheet_rows(recipe, run)
     result["artifacts"].append({"kind": "excel", "label": f"{recipe['name']} - {run['end_day']:%d %b %Y}", "path": path})
 
@@ -178,7 +198,7 @@ def run_event_report(inp, stage, check_cancel=lambda: None, provider=None) -> di
     totals = {c["header"]: sum(r["values"][i] for r in rows) for i, c in enumerate(recipe["columns"])}
     result["event"].update({"rows": rows, "totals": totals, "end_day": run["end_day"].isoformat(), "month": run["month_start"].isoformat(),
                             "file": fname, "unique_events": steps[-1]["after_dedup"], "steps": steps, "compare": cmp,
-                            "campaign_label": recipe.get("sheet_campaign_label")})
+                            "campaign_label": recipe.get("sheet_campaign_label"), "blocks": blocks})
     if source == "claude":
         result["event"]["new_recipe"] = recipe
     if diffs:
