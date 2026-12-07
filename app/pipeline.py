@@ -56,6 +56,18 @@ def _safe(s: str) -> str:
     return re.sub(r"[^A-Za-z0-9._-]+", "_", s or "").strip("_")[:60]
 
 
+def no_campaign_rows_message(raw: list[dict]) -> str:
+    from .engine.event_report import sniff_appsflyer
+    af = [f["name"] for f in raw if (f.get("inspection") or {}).get("appsflyer")
+          or (f.get("ext") == ".csv" and os.path.exists(f.get("path") or "") and sniff_appsflyer(f["path"], f["name"]))]
+    if af and len(af) * 2 >= len(raw):
+        return ("These raw files are AppsFlyer in-app event exports, which have no campaign spend, impressions or clicks, "
+                "so a Campaign report can't be built from them. Start a new report, choose Report type 'Daily app-event report', "
+                "and upload the AppsFlyer exports plus yesterday's report under 'Previous day report'.")
+    return ("No campaign rows were found in the raw files: none of their sheets has reporting metrics such as spend, impressions "
+            "or clicks. Check that the uploads are the platform exports (Meta, Snapchat, TikTok, Google, LinkedIn, X).")
+
+
 def run_version(inp: VersionInput, stage, check_cancel=lambda: None, provider=None) -> dict:
     provider = provider or AI.get_provider()
     t = inp.task
@@ -158,6 +170,13 @@ def run_version(inp: VersionInput, stage, check_cancel=lambda: None, provider=No
         result["questions"] = [q.as_dict() for q in questions]
         return result
     check_cancel()
+
+    if norm is None or norm.df.empty or "_excluded" not in norm.df.columns:
+        # nothing readable as campaign data (e.g. AppsFlyer event exports sent as a campaign report)
+        stage("blocked", "No campaign rows found in the raw files")
+        result["status"] = "blocked"
+        result["error"] = no_campaign_rows_message(raw)
+        return result
 
     # ---------------- Calculating
     stage("calculating", "Calculating figures (deterministic engine)")
