@@ -9,3 +9,4 @@
 | KI-5 | Staging | gap | No staging service; use Render preview environments for fix PRs (docs/ai-support.md). |
 
 - 2026-11-28: Agent PR test status stuck on "pending" with a fine-grained token (no Checks permission). Fixed by falling back to Actions runs, then commit statuses. See docs/fixes/2026-11-28-checks-fallback.md.
+- 2026-12-07: FAB AppsFlyer exports submitted as a Campaign report crashed with KeyError '_excluded'. Now blocked with a message naming 'Daily app-event report', and refused at submit. See docs/fixes/2026-12-07-appsflyer-as-campaign-report.md.

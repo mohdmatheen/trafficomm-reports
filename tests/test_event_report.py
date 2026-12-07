@@ -509,3 +509,55 @@ def test_web_event_report_is_fab_only(emp, tmp_path):
     assert r.status_code == 200 and not r.json().get("appsflyer")
     with Session() as s:
         assert "appsflyer" not in (s.get(TaskFile, r.json()["id"]).inspection or {})
+
+
+# ---------------------------------------------------------------------------------------------- AppsFlyer files sent as a campaign report
+def test_appsflyer_exports_as_campaign_report_block_with_fix(tmp_path):
+    """Task 63 (2026-12-07): AppsFlyer exports + CASA reports submitted as a Campaign report crashed in calc.prepare with
+    KeyError '_excluded' (no campaign rows -> empty dataset). It must stop with a message that names the right report type."""
+    from app.engine import ai
+    prev = previous_report(str(tmp_path), 4)
+    raw = write_exports(str(tmp_path / "raw5"), 5)
+    files = [{"id": i + 1, "name": f["name"], "path": f["path"], "ext": ".csv", "role": "raw", "uploaded_order": i} for i, f in enumerate(raw)]
+    files.append({"id": 99, "name": os.path.basename(prev), "path": prev, "ext": ".xlsx", "role": "raw", "uploaded_order": 9})
+    task = {"title": "CASA Report", "client": "FAB", "deliverables": ["excel"], "instructions": ""}
+    inp = VersionInput(task=task, files=files, profile={}, answers={}, plan_overrides={}, workdir=str(tmp_path / "w"), version_number=1)
+    res = run_version(inp, lambda *a: None, provider=ai.RuleProvider())
+    assert res["status"] == "blocked"
+    assert "AppsFlyer" in res["error"] and "Daily app-event report" in res["error"]
+
+
+def test_empty_campaign_dataset_blocks_without_crash(tmp_path):
+    """Any raw file with no reporting metrics gives a clear block, never a KeyError."""
+    from app.engine import ai
+    path = tmp_path / "notes.csv"
+    path.write_text("Name,Comment\nfoo,bar\nbaz,qux\n")
+    files = [{"id": 1, "name": "notes.csv", "path": str(path), "ext": ".csv", "role": "raw", "uploaded_order": 0}]
+    task = {"title": "x", "client": "ATC", "deliverables": ["excel"], "instructions": ""}
+    inp = VersionInput(task=task, files=files, profile={}, answers={}, plan_overrides={}, workdir=str(tmp_path / "w"), version_number=1)
+    res = run_version(inp, lambda *a: None, provider=ai.RuleProvider())
+    assert res["status"] == "blocked" and "No campaign rows" in res["error"]
+
+
+def test_web_fab_campaign_report_with_only_appsflyer_files_is_refused(emp, tmp_path):
+    from sqlalchemy import select
+
+    from app.db import Client, Profile, Session, User, UserClient
+    from tests.test_web_acceptance import H
+    with Session() as s:
+        fab = s.scalar(select(Client).where(Client.name == "FAB"))
+        if not fab:
+            fab = Client(name="FAB", short="FAB")
+            s.add(fab)
+            s.flush()
+            s.add(Profile(client_id=fab.id, name="FAB rules", settings={}))
+            sara = s.scalar(select(User.id).where(User.email == "employee@trafficomm.local"))
+            s.add(UserClient(user_id=sara, client_id=fab.id))
+        s.commit()
+        fab_id = fab.id
+    tid = emp.post("/api/tasks", json={"client_id": fab_id}, headers=H).json()["id"]
+    assert emp.patch(f"/api/tasks/{tid}", headers=H, json={"title": "CASA Report", "deliverables": ["excel"]}).status_code == 200
+    for f in write_exports(str(tmp_path / "raw"), 3):
+        assert emp.post(f"/api/tasks/{tid}/files", headers=H, files={"file": (f["name"], open(f["path"], "rb"))}, data={"role": "raw"}).status_code == 200
+    r = emp.post(f"/api/tasks/{tid}/submit", headers=H)
+    assert r.status_code == 400 and "Daily app-event report" in r.text

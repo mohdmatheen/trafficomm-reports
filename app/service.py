@@ -158,6 +158,11 @@ def submit_task(s, task: Task, user: User) -> TaskVersion:
         raise UserError(f"Daily app-event reports aren't set up for {task.client.name}. Choose Campaign report.")
     if "event_report" in task.deliverables and not any(f.role == "previous_report" for f in files):
         raise UserError("Upload the previous day's report under 'Previous day report'. It sets the layout and is used to check today's figures.")
+    raw_files = [f for f in files if f.role == "raw"]
+    if "event_report" not in task.deliverables and event_reports_allowed(task) and raw_files \
+            and all((f.inspection or {}).get("appsflyer") for f in raw_files):
+        raise UserError("These raw files are AppsFlyer in-app event exports. Choose Report type 'Daily app-event report' "
+                        "and upload yesterday's report under 'Previous day report'.")
     v = TaskVersion(task_id=task.id, number=1, kind="initial", file_ids=[f.id for f in files], created_by=user.id, answers={}, plan_overrides={})
     s.add(v)
     s.flush()
